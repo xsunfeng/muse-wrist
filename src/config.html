@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Wrist settings</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 24px auto; padding: 0 20px; max-width: 430px; background: Canvas; color: CanvasText; }
+  h1 { margin-bottom: 8px; }
+  label { display: block; font-weight: 650; margin: 16px 0; }
+  input, button { box-sizing: border-box; width: 100%; font: inherit; padding: 12px; margin-top: 5px; border: 1px solid GrayText; border-radius: 8px; }
+  input { background: Field; color: FieldText; }
+  button { background: #164fb5; color: white; border: 0; font-weight: 650; }
+  button:disabled { opacity: .6; }
+  #relay { font-size: .85rem; overflow-wrap: anywhere; }
+  #status { font-weight: 650; }
+</style>
+<h1>Muse Wrist</h1>
+<p id="relay"></p>
+<form id="settings">
+  <label>Relay key<input id="key" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="64-character key"></label>
+  <label>InstaBox relay token<input id="portToken" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="ibp_… or the relay’s private link"></label>
+  <button id="save" disabled>Save relay</button>
+</form>
+<p id="status" role="status" aria-live="polite">Connecting to Pebble…</p>
+<script>
+const key = document.querySelector('#key');
+const token = document.querySelector('#portToken');
+const save = document.querySelector('#save');
+const status = document.querySelector('#status');
+
+function savedFields(config) {
+  key.placeholder = config.hasKey ? 'Leave blank to keep saved key' : '64-character key';
+  token.placeholder = config.hasPortToken ? 'Leave blank to keep saved token' : 'ibp_… or the relay’s private link';
+}
+
+const connectionHint = setTimeout(() => {
+  status.textContent = 'Open Muse Wrist on your connected watch, then reopen these settings.';
+}, 8000);
+
+Pebble.addEventListener('ready', async ({ target }) => {
+  if (target !== 'pkjs') return;
+  try {
+    const current = await Pebble.sendMessage('pkjs', { type: 'get' });
+    if (!current || !current.origin) throw new Error('No settings reply');
+    clearTimeout(connectionHint);
+    document.querySelector('#relay').textContent = current.origin;
+    savedFields(current);
+    status.textContent = current.hasKey && current.hasPortToken ? 'Relay settings are saved.' : 'Use the relay credentials, not the installer download link.';
+    save.disabled = false;
+  } catch (_) {
+    clearTimeout(connectionHint);
+    status.textContent = 'Open Muse Wrist on your connected watch, then reopen these settings.';
+  }
+});
+
+document.querySelector('#settings').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  save.disabled = true;
+  status.textContent = 'Saving…';
+  try {
+    const reply = await Pebble.sendMessage('pkjs', { type: 'save', key: key.value, portToken: token.value });
+    if (reply.saved) {
+      key.value = token.value = '';
+      savedFields(reply);
+      status.textContent = 'Saved. Press Select on your watch to ask a question.';
+    } else {
+      status.textContent = reply.error;
+      if (reply.field) (reply.field === 'key' ? key : token).focus();
+    }
+  } catch (_) {
+    status.textContent = 'Could not save. Reopen settings in the Pebble app.';
+  } finally {
+    save.disabled = false;
+  }
+});
+</script>
+</html>

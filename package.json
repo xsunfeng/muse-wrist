@@ -1,0 +1,70 @@
+{
+  "name": "muse-wrist",
+  "version": "0.3.11",
+  "author": "Muse Wrist",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "pebble": {
+    "uuid": "24a57ecc-249a-4680-8d27-95ee759e487a",
+    "displayName": "Muse Wrist",
+    "sdkVersion": "3",
+    "targetPlatforms": [
+      "basalt",
+      "emery",
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "enableMultiJS": true,
+    "configPage": "src/config.html",
+    "capabilities": [
+      "configurable"
+    ],
+    "messageKeys": [
+      "Turn",
+      "Question",
+      "Status",
+      "Answer"
+    ],
+    "resources": {
+      "media": [
+        {
+          "type": "bitmap",
+          "name": "JOLLY_MENU",
+          "file": "images/jolly-menu-25.png",
+          "menuIcon": true
+        },
+        {
+          "type": "bitmap",
+          "name": "JOLLY_FULL",
+          "file": "images/jolly-full-48.png"
+        },
+        {
+          "type": "bitmap",
+          "name": "JOLLY_THINKING",
+          "file": "images/jolly-thinking-32.png"
+        },
+        {
+          "type": "bitmap",
+          "name": "JOLLY_SMILE",
+          "file": "images/jolly-smile-32.png"
+        }
+      ]
+    },
+    "usesPermissions": [
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "relay.example.com"
+          ]
+        },
+        "reason": "Send questions to your Muse Wrist relay and receive replies.",
+        "required": true
+      }
+    ]
+  }
+}

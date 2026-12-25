@@ -6,6 +6,12 @@ This setup uses an owner-only InstaBox, a private HTTPS port, and a visible Chro
 
 ## 1. Prepare the relay on InstaBox
 
+### Free plan ($0)
+
+The [InstaBox Free plan](https://instabox.sh/docs/account/pricing) is sufficient for this setup; no paid upgrade is required. It includes one standard Linux machine (4 vCPU, 8 GiB RAM), 20 GiB of disk, and 100 GiB of outbound traffic per month. Select **Free** and a standard Linux machine in the dashboard; keep port 8766 private.
+
+Free machines [auto-pause after 30 minutes of inactivity and have a per-run limit](https://instabox.sh/docs/machines/auto-pause), so this is not an always-on relay. Authenticated requests can wake an automatically paused machine, but the next watch request may take longer. If you paused or stopped the machine yourself, resume or start it manually. If it boots without restoring the old process, start the relay again. Check the current [plan limits](https://instabox.sh/docs/account/limits) if behavior or allowances differ.
+
 Open the **Computer** desktop on your private InstaBox. In a terminal inside that desktop, clone your private repository using your own GitHub authentication, then enter its root:
 
 ```sh

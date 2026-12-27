@@ -1,6 +1,6 @@
 {
   "name": "muse-wrist",
-  "version": "0.3.11",
+  "version": "0.3.31",
   "author": "Muse Wrist",
   "keywords": [
     "pebble-app"
@@ -27,7 +27,9 @@
       "Turn",
       "Question",
       "Status",
-      "Answer"
+      "Answer",
+      "Warmup",
+      "Check"
     ],
     "resources": {
       "media": [

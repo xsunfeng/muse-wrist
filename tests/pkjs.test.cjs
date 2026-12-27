@@ -18,12 +18,13 @@ const state = (extra = {}) => ({ ticket: 'test-epoch.100', stage: 'pending', acc
 const queued = (extra = {}) => state({ accepted: true, ...extra });
 const answer = { status: 200, answer: 'fixture reply' };
 
-function fixture({ failMethod, portToken = portTokenDefault, storage } = {}) {
+function fixture({ failMethod, portToken = portTokenDefault, storage, startTime = 0 } = {}) {
   storage ||= new Map([[configKey, JSON.stringify({ ...settings, portToken })]]);
   const requests = [], messages = [], aborted = [], timers = new Map();
   const listeners = {};
-  let nextId = 0, nextTimer = 0, now = 0;
+  let nextId = 0, nextTimer = 0, now = startTime;
   const ctx = vm.createContext({
+    Date: { now: () => now },
     setTimeout(fn, ms) { timers.set(++nextTimer, { fn, at: now + ms }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
     localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
@@ -60,6 +61,9 @@ function fixture({ failMethod, portToken = portTokenDefault, storage } = {}) {
     statuses: () => messages.map(m => m.data.Status),
     posts: () => requests.filter(r => r.method === 'POST'),
     ask: (Turn = 1, Question = 'fixture question') => listeners.appmessage({ payload: { Turn, Question } }),
+    warm: (Warmup = 1) => listeners.appmessage({ payload: { Warmup } }),
+    check: (Turn = 1) => listeners.appmessage({ payload: { Turn, Check: 1 } }),
+    message: payload => listeners.appmessage({ payload }),
     tick(ms) {
       const target = now + ms;
       while (true) {
@@ -309,6 +313,10 @@ function startPost(f, turn = 1, question) {
   return url;
 }
 
+function cached(url, watchTurn = 1, started = 0) {
+  return { id: url.slice(-32), epoch: 'test-epoch', watchTurn, started };
+}
+
 const noReply = { status: 504, error: 'no_reply' };
 
 test('busy watch rebind aborts in-flight POST; no retry or new draft POST; result uses current Turn', () => {
@@ -407,14 +415,14 @@ test('429 after PKJS relaunch recovers previous possibly sent ID, not rejected d
     const f = fixture();
     const old = startPost(f);
     if (accepted) f.load(2, 202, { accepted: true });
-    assert.deepEqual(f.saved(), { ...settings, replyTurns: [{ id: old.slice(-32), epoch: 'test-epoch' }] });
+    assert.deepEqual(f.saved(), { ...settings, replyTurns: [cached(old)] });
     const g = fixture({ storage: f.storage });
     const rejected = startPost(g, 4, 'separate draft');
     assert.notEqual(old, rejected);
     g.load(2, 429, {});
     assert.deepEqual(g.messages.at(-1).data, { Turn: 4, Status: 8 });
     checkGet(g.requests[2], old);
-    assert.deepEqual(g.saved().replyTurns, [{ id: old.slice(-32), epoch: 'test-epoch' }]);
+    assert.deepEqual(g.saved().replyTurns, [cached(old)]);
     g.load(3, 200, queued({ result: answer }));
     assert.deepEqual(g.messages.at(-1).data, { Turn: 4, Status: 2, Answer: answer.answer });
     assert.equal(g.posts().length, 1); // Only the normal submission rejected with 429, no replay.
@@ -470,7 +478,7 @@ test('403/409/401 definitive POST rejections do not persist their own IDs', () =
     const f = fixture(); const old = startPost(f);
     const g = fixture({ storage: f.storage });
     startPost(g, 2); g.load(2, status, {});
-    assert.deepEqual(g.saved().replyTurns, [{ id: old.slice(-32), epoch: 'test-epoch' }]);
+    assert.deepEqual(g.saved().replyTurns, [cached(old)]);
     assert.equal(g.requests.length, 2);
     assert.equal(g.timers.size, 0);
   }
@@ -515,4 +523,356 @@ test('recovery stops on expired exact IDs, epoch mismatch, or explicit not_sent 
     assert.equal(f.timers.size, 0);
     assert.equal(f.posts().length, 1);
   }
+});
+
+test('only numeric Warmup=1 without send data is accepted; missing setup stays silent', () => {
+  const f = fixture();
+  for (const value of ['1', true, 0, 2, null]) f.warm(value);
+  for (const payload of [undefined, { Warmup: 1, Turn: 1 }, { Warmup: 1, Question: 'unconfirmed' }]) f.message(payload);
+  assert.equal(f.requests.length, 0);
+  const g = fixture({ storage: new Map() });
+  g.warm();
+  assert.equal(g.requests.length, 0);
+  assert.equal(g.messages.length, 0);
+});
+
+test('cancel/no Send: only one authenticated, bodyless fresh-ID GET; no status, storage or keepalive', () => {
+  const f = fixture();
+  const unmodified = f.storage.get(configKey);
+  f.warm(); f.warm();
+  const url = checkGet(f.requests[0]);
+  f.tick(9000);
+  assert.equal(f.requests.length, 1);
+  f.load(1, 200, state()); f.warm();
+  f.tick(180000);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.messages.length, 0);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.storage.get(configKey), unmodified);
+  f.warm();
+  assert.notEqual(checkGet(f.requests[1]), url);
+  assert.equal(f.posts().length, 0);
+});
+
+test('cold wake overlap: Send shares the in-flight GET and posts only the confirmed question', () => {
+  const f = fixture();
+  f.warm(); f.tick(3000); f.ask(7);
+  const url = checkGet(f.requests[0]);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.statuses(), [1]);
+  assert.equal(f.saved().replyTurns, undefined);
+  f.tick(6500); f.warm();
+  assert.equal(f.requests.length, 1);
+  f.load(1, 200, state());
+  checkPost(f.requests[1], url);
+  f.load(2, 202, { accepted: true }); f.tick(1000);
+  checkGet(f.requests[2], url);
+  f.load(3, 200, queued({ result: answer }));
+  assert.deepEqual(f.messages.at(-1).data, { Turn: 7, Status: 2, Answer: answer.answer });
+  f.messages.at(-1).ack();
+  assert.equal(f.saved().replyTurns, undefined);
+  f.warm();
+  assert.notEqual(checkGet(f.requests[3]), url);
+});
+
+test('fast warmup is consumed once; no-op settings save retains it', () => {
+  const f = fixture();
+  f.warm(); const url = checkGet(f.requests[0]); f.load(1, 200, state());
+  f.tick(1000); f.save({}); f.ask();
+  checkPost(f.requests[1], url);
+  f.load(2, 202, { accepted: true }); f.tick(1000);
+  f.load(3, 200, queued({ result: answer }));
+  f.ask(2);
+  assert.notEqual(checkGet(f.requests[3]), url);
+});
+
+test('warmup beyond the 30s bound is ignored and Send gets a fresh preflight ID', () => {
+  const f = fixture();
+  f.warm(); const url = checkGet(f.requests[0]); f.load(1, 200, state());
+  f.tick(30000); f.ask();
+  const fresh = checkGet(f.requests[1]);
+  assert.notEqual(fresh, url);
+  f.load(2, 200, state());
+  checkPost(f.requests[2], fresh);
+});
+
+test('warmup errors before Send are silent and preserve the original retry budget', () => {
+  for (const failure of ['error', 'timeout', 'abort', 'deadline', 401, 429, 502, 503, 504]) {
+    const f = fixture(); f.warm(); const url = checkGet(f.requests[0]);
+    if (failure === 'deadline') f.tick(12000);
+    else if (typeof failure === 'number') f.load(1, failure, {});
+    else f.event(1, failure);
+    f.tick(60000);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.messages.length, 0);
+    assert.equal(f.timers.size, 0);
+    f.ask(); const fresh = checkGet(f.requests[1]); assert.notEqual(fresh, url);
+    f.load(2, 503, {}); f.tick(1000);
+    checkGet(f.requests[2], fresh);
+    f.load(3, 200, state()); checkPost(f.requests[3], fresh);
+    assert.deepEqual(f.statuses(), [1, 4]);
+  }
+  const g = fixture({ failMethod: 'GET' });
+  g.warm(); g.tick(180000);
+  assert.equal(g.requests.length, 1);
+  assert.equal(g.messages.length, 0);
+  assert.equal(g.timers.size, 0);
+});
+
+test('bad warmup response during Send falls back to fresh ID and normal validation', () => {
+  for (const body of ['bogus', {}, state({ ticket: 'bogus' }), state({ accepted: 0 }), queued(),
+    state({ stage: 'delivered' }), state({ result: answer }), state({ error: 'not_sent' })]) {
+    const f = fixture(); f.warm(); const url = checkGet(f.requests[0]); f.ask();
+    f.load(1, 200, body);
+    const fresh = checkGet(f.requests[1]); assert.notEqual(fresh, url);
+    assert.deepEqual(f.statuses(), [1]);
+    assert.equal(f.saved().replyTurns, undefined);
+    f.load(2, 200, state()); checkPost(f.requests[2], fresh);
+  }
+});
+
+test('overlapping warmup that hangs aborts once; late warmup reply cannot POST', () => {
+  const f = fixture(); f.warm(); const old = f.xhr(1); f.tick(4000); f.ask();
+  f.tick(7999);
+  assert.equal(f.requests.length, 1);
+  f.tick(1);
+  assert.deepEqual(f.aborted, [1]);
+  const fresh = checkGet(f.requests[1]); assert.notEqual(fresh, f.requests[0].url);
+  old.status = 200; old.responseText = JSON.stringify(state()); old.onload(); old.onerror();
+  assert.equal(f.posts().length, 0);
+  f.load(2, 200, state()); checkPost(f.requests[2], fresh);
+});
+
+test('settings changes invalidate idle and adopted warmups even if settings are restored', () => {
+  for (const completed of [false, true]) {
+    const f = fixture(); f.warm(); const url = checkGet(f.requests[0]); const old = f.xhr(1);
+    if (completed) f.load(1, 200, state());
+    f.save({ portToken: 'ibp_changed' });
+    assert.deepEqual(f.aborted, completed ? [] : [1]);
+    f.save({ portToken: portTokenDefault });
+    f.ask(); const fresh = checkGet(f.requests[1]); assert.notEqual(fresh, url);
+    old.status = 200; old.responseText = JSON.stringify(state()); old.onload();
+    assert.equal(f.posts().length, 0);
+    f.load(2, 200, state()); checkPost(f.requests[2], fresh);
+  }
+  const g = fixture(); g.warm(); const old = g.xhr(1); g.ask();
+  g.save({ portToken: 'ibp_changed' }); g.save({ portToken: portTokenDefault });
+  old.status = 200; old.responseText = JSON.stringify(state()); old.onload();
+  assert.deepEqual(g.aborted, [1]);
+  assert.deepEqual(g.statuses(), [1, 3]);
+  assert.match(g.messages.at(-1).data.Answer, /settings changed/);
+  assert.equal(g.posts().length, 0);
+});
+
+test('Warmup does not disturb pending/recovery; rebind while adopted aborts the GET', () => {
+  const f = fixture(); f.warm(); const old = f.xhr(1); f.ask(); f.warm(); f.ask(2);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.aborted, [1]);
+  old.status = 200; old.responseText = JSON.stringify(state()); old.onload();
+  assert.equal(f.posts().length, 0);
+  assert.equal(f.messages.at(-1).data.Turn, 2);
+  assert.match(f.messages.at(-1).data.Answer, /previous question was not sent/);
+  assert.equal(f.timers.size, 0);
+
+  const g = fixture(); g.warm(); g.load(1, 200, state()); g.ask();
+  g.load(2, 202, { accepted: true }); g.warm(); g.ask(2); g.warm();
+  const url = checkGet(g.requests[0]); checkPost(g.requests[1], url); checkGet(g.requests[2], url);
+  assert.equal(g.requests.length, 3);
+  assert.deepEqual(g.statuses(), [1, 8]);
+  g.tick(10000);
+  assert.equal(g.posts().length, 1);
+  assert.match(g.messages.at(-1).data.Answer, /Muse may still be processing/);
+  assert.equal(g.timers.size, 0);
+});
+
+test('adopted preflight retains exact-ID replay; a relay restart before POST fails closed', () => {
+  const f = fixture(); f.warm(); f.load(1, 200, state()); f.ask();
+  const url = checkGet(f.requests[0]); checkPost(f.requests[1], url);
+  f.event(2, 'error'); f.tick(1000); checkGet(f.requests[2], url);
+  f.load(3, 200, state({ ticket: 'test-epoch.101' }));
+  assert.deepEqual(f.requests[3], f.requests[1]);
+  f.load(4, 202, { accepted: true }); f.tick(1000); f.load(5, 200, queued({ result: answer }));
+  assert.deepEqual(f.statuses(), [1, 4, 2]);
+  const g = fixture(); g.warm(); g.load(1, 200, state()); g.ask();
+  g.load(2, 409, { error: 'ticket_conflict' }); g.tick(88000);
+  assert.deepEqual(g.statuses(), [1, 3]);
+  assert.equal(g.requests.length, 2);
+  assert.equal(g.saved().replyTurns, undefined);
+});
+
+test('only standalone numeric checks qualify; no early read, rebind or replay during submission', () => {
+  const f = fixture();
+  for (const payload of [{ Check: 1 }, { Turn: '1', Check: 1 }, { Turn: NaN, Check: 1 },
+    { Turn: 1.5, Check: 1 }, { Turn: 1, Check: '1' }, { Turn: 1, Check: true },
+    { Turn: 1, Check: 1, Question: 'not a send' }, { Turn: 1, Check: 1, Question: '' },
+    { Turn: 1, Check: 1, Warmup: 1 }, { Turn: 1, Check: 0, Question: 'also not a send' }]) f.message(payload);
+  f.check();
+  assert.equal(f.requests.length, 0);
+  f.ask(); f.check();
+  assert.equal(f.requests.length, 1);
+  const url = checkGet(f.requests[0]);
+  f.load(1, 200, state()); f.check();
+  assert.equal(f.requests.length, 2);
+  f.event(2, 'error'); f.check();
+  assert.equal(f.requests.length, 2); // A scheduled retry-check could replay a POST.
+  f.tick(1000); checkGet(f.requests[2], url);
+  f.load(3, 200, queued({ result: answer }));
+  assert.deepEqual(f.statuses(), [1, 4, 2]);
+  assert.equal(f.posts().length, 1);
+  assert.deepEqual(f.aborted, []);
+});
+
+test('active check pulls forward only the same scheduled poll; in-flight GET and watchdog stay intact', () => {
+  const f = fixture(); const url = startPost(f, 71);
+  f.load(2, 202, { accepted: true }); f.tick(1000);
+  f.load(3, 200, queued({ stage: 'delivered' }));
+  const oldTimer = [...f.timers.values()].find(t => t.at === 2000).fn;
+  f.check(72);
+  assert.equal(f.requests.length, 3);
+  f.check(71); f.check(71);
+  checkGet(f.requests[3], url);
+  oldTimer(); f.tick(1000);
+  assert.equal(f.requests.length, 4);
+  assert.deepEqual(f.statuses(), [1, 5]);
+  assert.deepEqual(f.aborted, []);
+  f.load(4, 200, queued({ stage: 'replying' }));
+  f.check(71); checkGet(f.requests[4], url);
+  f.tick(85999);
+  assert.equal(f.statuses().includes(8), false);
+  f.tick(1);
+  assert.deepEqual(f.messages.at(-1).data, { Turn: 71, Status: 8 });
+  checkGet(f.requests.at(-1), url);
+  f.load(f.requests.length, 200, queued({ result: answer }));
+  assert.deepEqual(f.messages.at(-1).data, { Turn: 71, Status: 2, Answer: answer.answer });
+  assert.equal(f.posts().length, 1);
+  assert.equal(f.timers.size, 0);
+});
+
+test('busy response to a nudged live GET never redirects to a cached predecessor', () => {
+  const f = fixture(); const url = startPost(f, 17);
+  f.load(2, 202, { accepted: true }); f.tick(1000);
+  f.load(3, 200, queued({ stage: 'replying' }));
+  const old = { ...cached(url, 16), id: 'b'.repeat(32) };
+  f.storage.set(configKey, JSON.stringify({ ...settings, replyTurns: [cached(url, 17), old] }));
+  f.check(17); checkGet(f.requests[3], url);
+  f.load(4, 429, {});
+  assert.deepEqual(f.saved().replyTurns, [cached(url, 17), old]);
+  assert.equal(f.requests.length, 4);
+  f.tick(1000); checkGet(f.requests[4], url);
+  f.load(5, 200, queued({ result: answer }));
+  assert.deepEqual(f.statuses(), [1, 6, 2]);
+  assert.equal(f.posts().length, 1);
+});
+
+test('fresh runtime retrieves only the original accepted or possibly-sent relay turn', () => {
+  for (const accepted of [false, true]) {
+    const f = fixture({ startTime: 1000 });
+    const url = startPost(f, 7123, 'content must not enter app settings');
+    if (accepted) f.load(2, 202, { accepted: true });
+    const target = cached(url, 7123, 1000);
+    assert.deepEqual(f.saved(), { ...settings, replyTurns: [target] });
+    const g = fixture({ storage: f.storage, startTime: 21000 });
+    g.save({}); g.check(7122);
+    assert.equal(g.requests.length, 0);
+    g.check(7123); g.check(7123);
+    checkGet(g.requests[0], url);
+    assert.equal(g.requests.length, 1);
+    assert.deepEqual(g.statuses(), []);
+    assert.deepEqual(g.saved().replyTurns, [{ ...target, watchChecked: true }]);
+    g.load(1, 200, queued({ stage: 'replying', result: answer }));
+    assert.deepEqual(g.messages.at(-1).data, { Turn: 7123, Status: 2, Answer: answer.answer });
+    g.check(7123);
+    assert.equal(g.requests.length, 1);
+    g.messages.at(-1).ack();
+    assert.equal(g.saved().replyTurns, undefined);
+    assert.equal(g.posts().length, 0);
+    assert.equal(g.timers.size, 0);
+  }
+});
+
+test('cold timeout is bounded, consumes only the matched slot, and survives duplicate checks after restart', () => {
+  const f = fixture(); const original = startPost(f, 41);
+  const g = fixture({ storage: f.storage, startTime: 1000 });
+  const newer = startPost(g, 42);
+  const h = fixture({ storage: g.storage, startTime: 20000 });
+  h.check(41); checkGet(h.requests[0], original);
+  const inactive = h.xhr(1);
+  h.tick(5000); h.check(41);
+  assert.deepEqual(h.aborted, [1]);
+  assert.equal(h.requests.length, 1);
+  h.tick(1000); checkGet(h.requests[1], original);
+  inactive.status = 200; inactive.responseText = JSON.stringify(queued({ result: answer })); inactive.onload();
+  h.tick(3999); h.check(41);
+  assert.deepEqual(h.statuses(), []);
+  h.tick(1);
+  assert.deepEqual(h.aborted, [1, 2]);
+  assert.deepEqual(h.statuses(), [3]);
+  assert.match(h.messages.at(-1).data.Answer, /Muse may still be processing/);
+  assert.equal(h.timers.size, 0);
+  assert.deepEqual(h.saved().replyTurns, [cached(newer, 42, 1000), { ...cached(original, 41), watchChecked: true }]);
+  const i = fixture({ storage: h.storage, startTime: 45000 });
+  i.check(41);
+  assert.equal(i.requests.length, 0);
+  assert.equal(h.posts().length, 0);
+});
+
+test('cold checks cannot use stale, future, legacy, ambiguous or changed-settings bindings', () => {
+  const original = cached(origin + '/turn/' + 'a'.repeat(32), 58, 1000);
+  for (const [entries, startTime] of [
+    [[original], 99000], [[original], 999], [[{ id: original.id, epoch: original.epoch }], 20000],
+    [[original, { ...original, id: 'b'.repeat(32) }], 20000]
+  ]) {
+    const f = fixture({ startTime });
+    f.storage.set(configKey, JSON.stringify({ ...settings, replyTurns: entries }));
+    const before = f.storage.get(configKey);
+    f.check(58);
+    assert.equal(f.requests.length, 0);
+    assert.equal(f.storage.get(configKey), before);
+  }
+  const f = fixture({ startTime: 20000 });
+  f.storage.set(configKey, JSON.stringify({ ...settings, replyTurns: [original] }));
+  f.save({ portToken: 'ibp_changed' }); f.save({ portToken: portTokenDefault }); f.check(58);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.saved().replyTurns, undefined);
+});
+
+test('cold recovery validates exact epoch, acceptance and stage, and aborts on settings change', () => {
+  const f = fixture(); const url = startPost(f, 14);
+  const g = fixture({ storage: f.storage, startTime: 21000 });
+  g.check(14);
+  g.load(1, 200, state({ result: answer }));
+  g.tick(2000); checkGet(g.requests[1], url);
+  g.load(2, 200, queued({ stage: 'invalid', result: answer }));
+  g.tick(2000); checkGet(g.requests[2], url);
+  assert.deepEqual(g.statuses(), []);
+  g.load(3, 200, queued({ ticket: 'other-epoch.100', result: answer }));
+  assert.deepEqual(g.statuses(), [3]);
+  assert.match(g.messages.at(-1).data.Answer, /no longer available/);
+  assert.equal(g.posts().length, 0);
+  assert.equal(g.saved().replyTurns, undefined);
+  assert.equal(g.timers.size, 0);
+
+  const h = fixture(); startPost(h, 15);
+  const i = fixture({ storage: h.storage, startTime: 21000 });
+  i.check(15); const old = i.xhr(1);
+  i.save({ portToken: 'ibp_changed' }); i.save({ portToken: portTokenDefault }); i.check(15);
+  old.status = 200; old.responseText = JSON.stringify(queued({ result: answer })); old.onload();
+  assert.deepEqual(i.aborted, [1]);
+  assert.equal(i.requests.length, 1);
+  assert.deepEqual(i.statuses(), [3]);
+  assert.match(i.messages.at(-1).data.Answer, /settings changed/);
+  assert.equal(i.timers.size, 0);
+});
+
+test('a late final ACK ends same-runtime fallback silently for an already delivered original turn', () => {
+  const f = fixture(); const url = startPost(f, 71);
+  f.load(2, 202, { accepted: true }); f.tick(1000);
+  f.load(3, 200, queued({ result: answer }));
+  const final = f.messages.at(-1);
+  f.check(71); checkGet(f.requests[3], url);
+  final.ack();
+  assert.deepEqual(f.aborted, [4]);
+  assert.deepEqual(f.statuses(), [1, 2]);
+  assert.equal(f.saved().replyTurns, undefined);
+  assert.equal(f.timers.size, 0);
 });

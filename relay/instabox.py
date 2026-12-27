@@ -28,7 +28,8 @@ async def main(serve):
             raise SystemExit('Invalid relay key. Not started.')
         if input('Allow authenticated watch questions in this side chat? Type START: ') != 'START':
             return
-        runner = web.AppRunner(make_private_app(key, muse), access_log=None)
+        runner = web.AppRunner(make_private_app(key, muse, trace_path=Path(__file__).resolve().parent.parent / 'reply-checkpoints.log'),
+                               access_log=None)
         await runner.setup()
         try:
             await web.TCPSite(runner, '127.0.0.1', 8766).start()
@@ -38,9 +39,20 @@ async def main(serve):
             await runner.cleanup()
 
 
-def make_private_app(key, muse):
+def make_private_app(key, muse, *, trace_path=None):
     from server import make_app
-    return make_app(key, muse, private_port=True)
+
+    def checkpoint(number, elapsed_ms, event):
+        line = f'MWTRACE turn={number} elapsed_ms={elapsed_ms} event={event}'
+        print(line, flush=True)
+        if trace_path is not None:
+            try:
+                with trace_path.open('a') as output:
+                    print(line, file=output)
+            except OSError:
+                pass  # Logging must not affect a turn.
+
+    return make_app(key, muse, private_port=True, checkpoint=checkpoint)
 
 
 if __name__ == '__main__':

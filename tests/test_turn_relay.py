@@ -256,8 +256,8 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             async def is_editable(self, **_kwargs):
                 return True
 
-            async def evaluate(self, _script):
-                return 0
+            async def evaluate_handle(self, _script):
+                return Before()
 
             async def fill(self, *_args, **_kwargs):
                 pass
@@ -265,8 +265,16 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             async def press(self, *_args, **_kwargs):
                 page.enters += 1
 
+        class Before:
+            async def evaluate(self, _script):
+                return 0
+
+            async def dispose(self):
+                page.before_disposed += 1
+
         class Page:
             enters = 0
+            before_disposed = 0
 
             def __init__(self):
                 self.url = url
@@ -299,6 +307,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([35000, 65000], page.params)
         self.assertEqual(2, page.enters)
         self.assertTrue(page.disposed)
+        self.assertEqual(2, page.before_disposed)
 
 
 if __name__ == '__main__':

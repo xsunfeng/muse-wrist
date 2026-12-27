@@ -53,26 +53,28 @@ def drive(watch_port,mon,port,out,model):
     def click(b):
         t.send_packet(QemuButton(state=b),MessageTargetQemu()); time.sleep(.1)
         t.send_packet(QemuButton(state=0),MessageTargetQemu())
+    def start_dictation(button):
+        click(button)
+        assert v.get(timeout=5)==APP
+        # Before confirmation the watch can only ask for a read-only warmup.
+        assert q.get(timeout=5)==(APP, {10004: 1})
+        voice.send_session_setup_result(SetupResult.Success,APP)
     try:
         time.sleep(1); snap(mon,out,'idle'); prior=None
         if model=='basalt':
-            click(4); assert v.get(timeout=5)==APP
-            voice.send_session_setup_result(SetupResult.Success,APP)
+            start_dictation(4)
             time.sleep(1); snap(mon,out,'stalled-dictation')
             time.sleep(25); snap(mon,out,'dictation-recovery')
             assert q.empty()
             assert (out/'stalled-dictation.png').read_bytes()!=(out/'dictation-recovery.png').read_bytes()
             print('Basalt: stalled dictation recovered without sending',flush=True)
-        click(4)
-        assert v.get(timeout=5)==APP
-        voice.send_session_setup_result(SetupResult.Success,APP)
+        start_dictation(4)
         time.sleep(1.4); voice.send_stop_audio()
         voice.send_dictation_result(TranscriptionResult.Success,[['Discard','this']],APP)
         time.sleep(3.1); snap(mon,out,'discard-draft'); assert q.empty()
 
         for i,(question,answer) in enumerate(zip(QUESTIONS,ANSWERS),1):
-            click(1 if i==1 else 4); assert v.get(timeout=5)==APP
-            voice.send_session_setup_result(SetupResult.Success,APP)
+            start_dictation(1 if i==1 else 4)
             time.sleep(1.4); snap(mon,out,f'listening-{i}'); voice.send_stop_audio()
             voice.send_dictation_result(TranscriptionResult.Success,[question[:-1].split()+[chr(8)+"?"]],APP)
             time.sleep(3.1); snap(mon,out,f'confirm-{i}'); assert q.empty(); click(4)
@@ -81,18 +83,6 @@ def drive(watch_port,mon,port,out,model):
             prior=turn
             if i==1:
                 time.sleep(.4); snap(mon,out,'sending-to-phone')
-                def bar_width(name):
-                    with Image.open(out/f'{name}.png') as im:
-                        rgb=im.convert('RGB'); y={'basalt':161,'emery':203,'gabbro':220}[model]*2
-                        return sum(b>r+20 and b>g+20 for r,g,b in (rgb.getpixel((x,y)) for x in range(rgb.width)))
-                assert bar_width('sending-to-phone')==0
-                start=time.monotonic(); bar=[]
-                for t_sec in (5,11,13):
-                    time.sleep(max(0,start+t_sec-time.monotonic()))
-                    name=f'bar-{t_sec}s'; snap(mon,out,name); bar.append(bar_width(name))
-                expected=176 if model=='basalt' else 240
-                assert 0 < bar[0] < bar[1] and bar[1:]==[expected-16,expected-16],(model,bar)
-                print(f'{model} bar advancing at 5s and capped short of full at 11s and 13s: {bar}',flush=True)
             p=subprocess.run(['node',str(ROOT/'fixture-phone.cjs'),str(port),str(turn),question],capture_output=True,text=True,check=True,timeout=15)
             msgs=[json.loads(s) for s in p.stdout.splitlines()]
             assert [m['Status'] for m in msgs]==([1,4,5,6,8,2] if i==1 else [1,5,6,2]) and msgs[-1]['Answer']==answer
@@ -103,6 +93,16 @@ def drive(watch_port,mon,port,out,model):
                 tx=app.send_message(APP,data); assert a.get(timeout=5)==tx
                 time.sleep(.65)
                 snap(mon,out,f"{'reply' if 'Answer' in msg else 'waiting'}-{i}")
+                if 'Answer' not in msg:
+                    # Check completed segments, not the pulsing segment or elapsed time.
+                    step={1:1,4:1,5:2,6:3,8:3}[msg['Status']]
+                    with Image.open(out/f'waiting-{i}.png') as image:
+                        rgb=image.convert('RGB')
+                        y={'basalt':150,'emery':176,'gabbro':193}[model]*2
+                        dx=22 if model=='basalt' else 30
+                        samples=[rgb.getpixel((rgb.width//2 + (2*k-3)*dx,y)) for k in range(4)]
+                        assert all(b>r and b>g and g-r>5 for r,g,b in samples[:step]),samples
+                        assert all(r==g==b for r,g,b in samples[step+1:]),samples
                 if i==1 and msg['Status']==1:
                     time.sleep(3.2); snap(mon,out,'waiting-advanced')
                 if msg['Status']==4: snap(mon,out,'retrying-relay')
@@ -135,7 +135,7 @@ def watch(model,port):
     board='pebble-snowy-bb' if model=='basalt' else 'pebble-'+model
     cpu='cortex-m4' if model=='basalt' else 'cortex-m33'
     spi_drive=f'if=none,id=spi-flash,format=raw,file={flash}' if model=='basalt' else f'if=mtd,format=raw,file={flash}'
-    cmd=[str(SDK/'toolchain/bin/qemu-pebble'),'-rtc','base=localtime','-serial','null','-serial',f'tcp:127.0.0.1:{wp},server=on,wait=off','-serial',f'file:{out / "serial.log"}','-monitor',f'tcp:127.0.0.1:{mp},server=on,wait=off','-display','none','-machine',board+(',audiodev=audio0' if sound else ''),'-cpu',cpu,'-kernel',str(fw/'qemu_micro_flash.bin'),'-drive',spi_drive,*sound]
+    cmd=[str(SDK/'toolchain/bin/qemu-pebble'),'-nic','none','-rtc','base=localtime','-serial','null','-serial',f'tcp:127.0.0.1:{wp},server=on,wait=off','-serial',f'file:{out / "serial.log"}','-monitor',f'tcp:127.0.0.1:{mp},server=on,wait=off','-display','none','-machine',board+(',audiodev=audio0' if sound else ''),'-cpu',cpu,'-kernel',str(fw/'qemu_micro_flash.bin'),'-drive',spi_drive,*sound]
     with (out/'qemu.log').open('wb') as log,subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT) as emu:
         try:
             for _ in range(60):
@@ -198,7 +198,7 @@ async def main(model):
     runner=web.AppRunner(app,access_log=None); await runner.setup()
     try:
         await web.TCPSite(runner,'127.0.0.1',0).start()
-        await asyncio.wait_for(asyncio.to_thread(watch,model,runner.addresses[0][1]),90)
+        await asyncio.wait_for(asyncio.to_thread(watch,model,runner.addresses[0][1]),120)
         assert seen==QUESTIONS and len(posts)==2 and dropped and wake_failed
         print(f'PASS {model}: two fixture replies ACKed',flush=True)
     finally: await runner.cleanup()

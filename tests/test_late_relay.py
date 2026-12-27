@@ -50,6 +50,12 @@ composer.addEventListener('keydown', event => {
   else if (mode === 'main-only') message('user', question, document.querySelector('#main'));
   else if (mode === 'text-lookalike') message('user', question.replace(' ', '  '));
   else if (mode === 'simultaneous') { message('user', question); message('user', question); }
+  else if (mode === 'optimistic') {
+    const row = message('user', '');
+    row.dataset.messageId = crypto.randomUUID();
+    row.innerHTML = '<div aria-busy="true"><p dir="auto"></p></div>';
+    row.querySelector('p').textContent = question;
+  }
   else if (mode === 'wrapped') {
     const row = message('user', '');
     row.innerHTML = '<span data-message-sender>You</span><div><p><span></span></p></div><button>Copy</button>';
@@ -236,7 +242,7 @@ class BrowserFixture(RelayFixture):
 
     async def test_main_pane_same_text_is_not_a_side_chat_delivery(self):
         await self.evaluate("() => { mode = 'main-only'; }")
-        await self.time_out()
+        await self.time_out(expected_stage='pending')
         await self.evaluate('''() => {
             message('assistant', 'MAIN ANSWER', document.querySelector('#main'));
             stop.hidden = true;
@@ -259,6 +265,252 @@ class BrowserFixture(RelayFixture):
         self.assertEqual({'status': 502, 'error': 'delivery_unconfirmed'}, (await self.await_result())['result'])
         self.assertFalse(await self.captured())
         await self.counts()
+
+    async def wait_delivered(self, rid=A):
+        async with asyncio.timeout(2):
+            while (await self.request(rid=rid))['stage'] != 'delivered':
+                await asyncio.sleep(.02)
+
+    async def test_completed_reply_when_older_history_is_virtualized(self):
+        await self.evaluate('''() => {
+            window.old = message('user', 'Older question');
+            window.oldAnswer = message('assistant', 'Older answer');
+        }''')
+        with patch.object(server, 'TURN_REPLY_MS', 2500):
+            await self.send()
+            await self.wait_delivered()
+            await self.evaluate('''() => {
+                old.remove();
+                oldAnswer.remove();
+                message('assistant', 'Final after history shrank');
+                stop.hidden = true;
+            }''')
+            self.assertEqual({'status': 200, 'answer': 'Final after history shrank'},
+                             (await self.await_result())['result'])
+            await self.counts()
+
+    async def test_late_reply_when_older_history_is_prepended(self):
+        await self.time_out()
+        await self.evaluate('''() => {
+            const fragment = document.createDocumentFragment();
+            message('user', 'Older question', fragment);
+            message('assistant', 'Older answer', fragment);
+            transcript.prepend(fragment);
+            message('assistant', 'Final after history grew');
+            stop.hidden = true;
+        }''')
+        self.assertEqual(TIMEOUT, (await self.request())['result'])
+        await asyncio.sleep(1.45)
+        self.assertEqual({'status': 200, 'answer': 'Final after history grew'},
+                         (await self.request())['result'])
+        await self.counts()
+
+    async def test_css_only_answer_visibility_wakes_the_observer(self):
+        with patch.object(server, 'TURN_REPLY_MS', 2700):
+            await self.send()
+            await self.wait_delivered()
+            await self.evaluate('''() => {
+                const answer = message('assistant', 'Final after CSS fade');
+                answer.animate([{opacity: 0}, {opacity: 0, offset: .8}, {opacity: 1}],
+                               {duration: 350, fill: 'both'});
+                stop.hidden = true;
+            }''')
+            self.assertEqual({'status': 200, 'answer': 'Final after CSS fade'},
+                             (await self.await_result())['result'])
+            await self.counts()
+
+    async def test_active_observer_rejects_transient_new_user_and_replacement(self):
+        for idx, operation in enumerate((
+            "const other = message('user', q); message('assistant', 'Other answer'); other.remove();",
+            "const row = transcript.lastElementChild; row.replaceWith(row.cloneNode(true)); message('assistant', 'Other answer');",
+        )):
+            with self.subTest(operation=operation), patch.object(server, 'TURN_REPLY_MS', 2000):
+                rid = (str(idx + 1) * 32)
+                await self.send(rid=rid)
+                async with asyncio.timeout(2):
+                    while (await self.request(rid=rid))['stage'] != 'delivered':
+                        await asyncio.sleep(.02)
+                await self.evaluate('q => { ' + operation + ' stop.hidden = true; }', QUESTION)
+                self.assertNotEqual(200, (await self.await_result(rid=rid))['result']['status'])
+                await self.counts(enters=idx + 1)
+                await self.evaluate('() => transcript.replaceChildren()')
+
+    async def test_optimistic_message_acknowledgement_does_not_end_turn(self):
+        for i, operation in enumerate((
+            "row.replaceWith(replacement);",
+            "row.dataset.messageId = replacement.dataset.messageId;",
+        )):
+            with self.subTest(operation=operation), patch.object(server, 'TURN_REPLY_MS', 2800):
+                rid = str(i + 1) * 32
+                await self.evaluate('''() => {
+                    transcript.replaceChildren();
+                    transcript.setAttribute('data-hatch-chat-column', '');
+                    transcript.setAttribute('role', 'log');
+                    mode = 'optimistic';
+                    message('user', 'Older prompt').dataset.messageId = 'older-prompt';
+                    message('assistant', 'Older answer').dataset.messageId = 'older-answer';
+                }''')
+                await self.send(rid=rid)
+                await self.wait_delivered(rid)
+                await self.evaluate('''() => {
+                    const row = transcript.lastElementChild;
+                    const replacement = row.cloneNode(true);
+                    replacement.dataset.messageId = 'canonical-user';
+                    replacement.querySelector('[aria-busy]').setAttribute('aria-busy', 'false');
+                    ''' + operation + '''
+                    row.querySelector('[aria-busy]').setAttribute('aria-busy', 'false');
+                    message('assistant', 'Correct streaming reply');
+                    stop.hidden = true;
+                }''')
+                self.assertEqual({'status': 200, 'answer': 'Correct streaming reply'},
+                                 (await self.await_result(rid=rid))['result'])
+                await self.counts(enters=i + 1)
+
+    async def test_late_read_survives_ack_but_not_a_second_replacement(self):
+        await self.evaluate('''() => {
+            transcript.setAttribute('data-hatch-chat-column', '');
+            transcript.setAttribute('role', 'log');
+            mode = 'optimistic';
+        }''')
+        await self.time_out()
+        self.assertTrue(await self.captured())
+        await self.evaluate('''() => {
+            const replacement = transcript.lastElementChild.cloneNode(true);
+            replacement.dataset.messageId = 'canonical-user';
+            replacement.querySelector('[aria-busy]').setAttribute('aria-busy', 'false');
+            transcript.lastElementChild.replaceWith(replacement);
+            message('assistant', 'Final after acknowledgement');
+            stop.hidden = true;
+        }''')
+        self.assertEqual(TIMEOUT, (await self.request())['result'])
+        self.assertTrue(await self.captured())
+        await self.evaluate('''() => {
+            const previous = transcript.firstElementChild;
+            const clone = previous.cloneNode(true);
+            clone.dataset.messageId = 'other-id';
+            previous.replaceWith(clone);
+        }''')
+        self.assertFalse(await self.captured())
+        await self.assert_stays_timed_out()
+
+    async def test_no_ack_for_ambiguous_or_changed_prompts(self):
+        for i, operation in enumerate((
+            "replacement.querySelector('p').textContent = 'Different prompt'; row.replaceWith(replacement);",
+            "row.replaceWith(replacement); const other = replacement.cloneNode(true); transcript.append(other); other.remove();",
+        )):
+            with self.subTest(operation=operation), patch.object(server, 'TURN_REPLY_MS', 2300):
+                rid = str(i + 1) * 32
+                await self.evaluate('''() => {
+                    transcript.replaceChildren();
+                    transcript.setAttribute('data-hatch-chat-column', '');
+                    transcript.setAttribute('role', 'log');
+                    mode = 'optimistic';
+                }''')
+                await self.send(rid=rid)
+                await self.wait_delivered(rid)
+                await self.evaluate('''() => {
+                    const row = transcript.lastElementChild;
+                    const replacement = row.cloneNode(true);
+                    replacement.dataset.messageId = 'canonical-user';
+                    replacement.querySelector('[aria-busy]').setAttribute('aria-busy', 'false');
+                    ''' + operation + '''
+                    message('assistant', 'Not safe to forward');
+                    stop.hidden = true;
+                }''')
+                self.assertEqual(502, (await self.await_result(rid=rid))['result']['status'])
+                await self.counts(enters=i + 1)
+
+    async def test_acknowledged_row_can_remount_with_its_same_id(self):
+        await self.evaluate('''() => {
+            transcript.setAttribute('data-hatch-chat-column', '');
+            transcript.setAttribute('role', 'log');
+            mode = 'optimistic';
+        }''')
+        with patch.object(server, 'TURN_REPLY_MS', 2700):
+            await self.send()
+            await self.wait_delivered()
+            await self.evaluate('''() => {
+                const row = transcript.lastElementChild;
+                row.dataset.messageId = 'canonical-user';
+                row.querySelector('[aria-busy]').setAttribute('aria-busy', 'false');
+            }''')
+            await self.evaluate('''() => {
+                const row = transcript.lastElementChild;
+                row.replaceWith(row.cloneNode(true));
+                message('assistant', 'Final answer after remount');
+                stop.hidden = true;
+            }''')
+            self.assertEqual({'status': 200, 'answer': 'Final answer after remount'},
+                             (await self.await_result())['result'])
+            await self.counts()
+
+    async def test_late_read_uses_the_same_row_id_after_remount(self):
+        await self.evaluate('''() => {
+            transcript.setAttribute('data-hatch-chat-column', '');
+            transcript.setAttribute('role', 'log');
+            mode = 'optimistic';
+        }''')
+        await self.time_out()
+        await self.evaluate('''() => {
+            const row = transcript.lastElementChild;
+            row.dataset.messageId = 'canonical-user';
+            row.querySelector('[aria-busy]').setAttribute('aria-busy', 'false');
+        }''')
+        await self.evaluate('''() => {
+            const row = transcript.lastElementChild;
+            row.replaceWith(row.cloneNode(true));
+            message('assistant', 'Saved final answer');
+            stop.hidden = true;
+        }''')
+        self.assertEqual(TIMEOUT, (await self.request())['result'])
+        await asyncio.sleep(1.45)
+        self.assertEqual({'status': 200, 'answer': 'Saved final answer'},
+                         (await self.request())['result'])
+        await self.counts()
+
+    async def test_acknowledged_turn_survives_same_pane_feed_refresh(self):
+        await self.evaluate('''() => {
+            transcript.setAttribute('data-hatch-chat-column', '');
+            transcript.setAttribute('role', 'log');
+            mode = 'optimistic';
+            message('user', 'Older prompt').dataset.messageId = 'old-history';
+            message('assistant', 'Do not return old answer').dataset.messageId = 'old-answer';
+        }''')
+        with patch.object(server, 'TURN_REPLY_MS', 4000):
+            await self.send()
+            await self.wait_delivered()
+            await self.evaluate('''() => {
+                const row = transcript.lastElementChild;
+                row.dataset.messageId = 'canonical-user';
+                row.querySelector('[aria-busy]').setAttribute('aria-busy', 'false');
+            }''')
+            await self.evaluate('''() => {
+                window.newFeed = transcript.cloneNode(true);
+                window.tail = newFeed.lastElementChild;
+                tail.remove();
+                transcript.replaceWith(newFeed);
+            }''')
+            await self.evaluate('''() => {
+                newFeed.append(tail);
+                message('assistant', 'Answer after refresh', newFeed);
+                stop.hidden = true;
+            }''')
+            self.assertEqual({'status': 200, 'answer': 'Answer after refresh'},
+                             (await self.await_result())['result'])
+            await self.counts()
+
+    async def test_active_observer_does_not_combine_panes(self):
+        with patch.object(server, 'TURN_REPLY_MS', 2200):
+            await self.send()
+            await self.wait_delivered()
+            await self.evaluate('''() => {
+                message('assistant', 'Side-chat answer');
+                message('assistant', 'MAIN ANSWER', document.querySelector('#main'));
+                stop.hidden = true;
+            }''')
+            self.assertEqual({'status': 200, 'answer': 'Side-chat answer'},
+                             (await self.await_result())['result'])
+            await self.counts()
 
     async def test_existing_fast_final_still_works(self):
         with patch.object(server, 'TURN_REPLY_MS', 2200):
@@ -308,6 +560,38 @@ class RouteFixture(RelayFixture):
         self.muse = StubMuse()
         self.client = await self.client_for(self.muse)
 
+    async def test_private_trace_distinguishes_capture_from_first_get(self):
+        from instabox import make_private_app
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        self.muse.read_release.set()
+        output = StringIO()
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        trace_path = Path(folder.name) / 'checkpoints.log'
+        client = TestClient(TestServer(make_private_app(KEY, self.muse, trace_path=trace_path)))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        headers = {'X-Muse-Wrist-Key': KEY}
+        with redirect_stdout(output):
+            ticket = (await self.request(client=client, headers=headers))['ticket']
+            await self.request('POST', status=202, headers=headers,
+                               json={'ticket': ticket, 'question': QUESTION}, client=client)
+            await self.request('HEAD', client=client, headers=headers)
+            async with asyncio.timeout(2):
+                while (await self.request(client=client, headers=headers))['result'] is None:
+                    await asyncio.sleep(.02)
+            await self.request(client=client, headers=headers)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(output.getvalue(), trace_path.read_text())
+        self.assertEqual(['accepted', 'delivered', 'reply_not_captured', 'result_504', 'late_200', 'get_200'],
+                         [line.split('event=')[-1] for line in lines])
+        for line in lines:
+            self.assertRegex(line, r'^MWTRACE turn=1 elapsed_ms=\d+ event=[a-z_0-9]+$')
+
     async def test_auth_unknown_head_post_no_recovery_and_terminal_cache(self):
         await self.send()
         await self.request(headers={}, status=401)
@@ -322,6 +606,35 @@ class RouteFixture(RelayFixture):
         await self.request('POST', status=202, json={'ticket': first['ticket'], 'question': QUESTION})
         self.assertEqual(['exact-token'], self.muse.reads)
         self.assertEqual([QUESTION], self.muse.calls)
+
+    async def test_capture_interruption_can_only_read_a_confirmed_turn(self):
+        for idx, (code, confirmed, expected) in enumerate((
+            ('browser_interrupted', True, 200),
+            ('browser_interrupted', False, 502),
+            ('turn_changed', True, 502),
+            ('chat_changed', True, 502),
+        )):
+            with self.subTest(code=code, confirmed=confirmed):
+                rid = str(idx + 1) * 32
+                self.muse.reads.clear()
+                self.muse.read_release.set()
+                calls = []
+
+                async def interrupted(question, progress, *, reply_timeout_ms, on_delivery):
+                    calls.append(question)
+                    progress('delivered')
+                    if confirmed:
+                        on_delivery('exact-token')
+                    raise server.DeliveryUnconfirmed(code)
+
+                self.muse.send_with_progress = interrupted
+                data = await self.send(rid=rid)
+                final = await self.await_result(rid=rid)
+                self.assertEqual(expected, final['result']['status'])
+                self.assertEqual(['exact-token'] if expected == 200 else [], self.muse.reads)
+                await self.request('POST', rid, status=202, json=data)
+                self.assertEqual(final, await self.request(rid=rid))
+                self.assertEqual([QUESTION], calls)
 
     async def test_unconfirmed_504_never_reads(self):
         self.muse.confirm = False

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout, async_playwright
 
-from server import NoReply, NotReady, TURN_TTL_SECONDS, make_app
+from server import DeliveryUnconfirmed, NoReply, NotReady, TURN_TTL_SECONDS, make_app
 
 THREAD_PATH = re.compile(r'/thread/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/?', re.I)
 EDITOR = '[data-hatch-composer-root] [data-lexical-editor="true"], [data-hatch-composer-root] textarea'
@@ -35,10 +35,123 @@ MATCH_USER = '''(row, question) => {
 }'''
 
 
+# Track the submitted row, not the total size of an infinite-scroll feed. The
+# web app can replace a locally busy row with the server-acknowledged row.
+FOLLOW_TURN = r'''(row, existing, question, pane) => {
+  let transcript = row.parentElement;
+  const feed = '[data-hatch-chat-column][role="log"]';
+  const item = '[data-message-item]';
+  const user = `${item}[data-message-role="user"]`;
+  const visible = node => node.getClientRects().length && node.checkVisibility({visibilityProperty: true, opacityProperty: true});
+  const matchesUser = ''' + MATCH_USER + r''';
+  const before = node => node?.isConnected && Boolean(row.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING);
+  const isUser = node => node.nodeType === 1 && node.matches(user);
+  const msgId = node => node.getAttribute('data-message-id');
+  const existingIds = new Set([...existing].map(msgId).filter(Boolean));
+  const peers = new Set(transcript.querySelectorAll(user));
+  const exact = text => text.replace(/\r\n?/g, '\n');
+  function sendingState(node) {
+    if (!isUser(node)) return null;
+    const bubbles = [...node.querySelectorAll('p[dir="auto"]')].filter(p => exact(p.textContent) === question);
+    if (bubbles.length !== 1) return null;
+    const bubble = bubbles[0].closest('[aria-busy]');
+    return node.contains(bubble) ? bubble.getAttribute('aria-busy') : null;
+  }
+  const supportedFeed = transcript.matches('[data-hatch-chat-column][role="log"]');
+  let rowId = msgId(row);
+  let awaitingAck = Boolean(rowId && supportedFeed && sendingState(row) === 'true');
+  let acknowledged = Boolean(rowId && supportedFeed && sendingState(row) === 'false');
+  function invalidated(records) {
+    if (acknowledged && !transcript.isConnected) {
+      // History refresh can replace the feed and mount its tail in two commits.
+      // Stay in the same pane and only resume on the already-confirmed ID.
+      if (!pane.isConnected) return true;
+      const feeds = [...pane.querySelectorAll(feed)];
+      if (feeds.length !== 1) return feeds.length > 1;
+      const replacement = feeds[0];
+      const users = [...replacement.querySelectorAll(user)];
+      const same = users.filter(node => msgId(node) === rowId);
+      if (same.length > 1 || users.some(node => !existingIds.has(msgId(node)) && msgId(node) !== rowId)) return true;
+      if (records.some(({target, addedNodes, removedNodes}) => replacement.contains(target) &&
+          [...addedNodes, ...removedNodes].some(node => isUser(node) &&
+          !existingIds.has(msgId(node)) && !same.includes(node)))) return true;
+      if (!same.length) return false;
+      const candidate = same[0];
+      if (candidate !== users.at(-1) || candidate.parentElement !== replacement) return true;
+      if (sendingState(candidate) !== 'false') return false;
+      transcript = replacement;
+      row = candidate;
+      peers.clear();
+      for (const node of users) peers.add(node);
+      return false;
+    }
+    // A removal's nextSibling can itself be removed later in the same batch.
+    const removedNext = new Map();
+    const addedUsers = new Set();
+    for (const {target, nextSibling, addedNodes, removedNodes} of records) {
+      if (target !== transcript) continue;
+      for (const node of removedNodes) removedNext.set(node, nextSibling);
+      for (const node of addedNodes) if (isUser(node)) addedUsers.add(node);
+    }
+    function beforeOrAtRow(node) {
+      const seen = new Set();
+      while (node && !node.isConnected && !seen.has(node)) {
+        seen.add(node);
+        node = removedNext.get(node);
+      }
+      return node === row || before(node);
+    }
+    const previousRow = row;
+    const rowRemoved = records.some(record => [...record.removedNodes].some(node => node.contains(row)));
+    if (rowRemoved || msgId(row) !== rowId) {
+      // The same pane can remount an acknowledged row under its existing ID.
+      // A different ID is accepted only for the original busy→sent handoff.
+      const candidate = rowRemoved && addedUsers.size === 1 ? [...addedUsers][0] : row;
+      const id = msgId(candidate);
+      const users = [...transcript.querySelectorAll(user)];
+      const remount = rowRemoved && acknowledged && id === rowId;
+      const handoff = awaitingAck && id !== rowId;
+      if ((!remount && !handoff) || (rowRemoved && (!removedNext.has(row) || row.isConnected)) ||
+          addedUsers.size !== Number(rowRemoved) || candidate.parentElement !== transcript ||
+          users.at(-1) !== candidate || users.some(node => node !== candidate && !peers.has(node)) ||
+          !id || existingIds.has(id) || sendingState(candidate) !== 'false') return true;
+      row = candidate;
+      rowId = id;
+      awaitingAck = false;
+      acknowledged = true;
+    }
+    return records.some(({target, attributeName, oldValue, nextSibling, addedNodes, removedNodes}) => {
+      if (target === row && (attributeName === 'data-message-role' || attributeName === 'data-message-item')) return true;
+      if (!transcript.contains(target)) return false;
+      if (target === transcript ? beforeOrAtRow(nextSibling) : before(target)) return false;
+      if (attributeName === 'data-message-role' && (oldValue === 'user' || target.matches(user))) return true;
+      return [...addedNodes, ...removedNodes].some(node => node !== row && node !== previousRow &&
+        node.nodeType === 1 && (node.matches(user) || node.querySelector(user)));
+    });
+  }
+  function answer() {
+    if (!pane.contains(transcript) || !row.isConnected || row.parentElement !== transcript || !visible(row) || !row.matches(user) ||
+        msgId(row) !== rowId || !matchesUser(row, question) ||
+        (awaitingAck && sendingState(row) !== 'false')) return null;
+    const nodes = [];
+    for (const node of transcript.querySelectorAll(item)) {
+      if (node === row || row.contains(node) || before(node)) continue;
+      if (existing.has(node) || existingIds.has(msgId(node)) || node.dataset.messageRole === 'user') return null;
+      if (node.dataset.messageRole === 'assistant' && visible(node)) nodes.push(node);
+    }
+    const texts = nodes.map(node => node.innerText.trim()).filter(Boolean);
+    if (!texts.length || texts.some(text => /^Thinking(?:\s*(?:\.{3}|…))?$/i.test(text))) return null;
+    return {text: texts.join('\n\n'), nodes};
+  }
+  return {row: () => row, invalidated, answer};
+}'''
+
+
 # The existing DOM contract exposes roles, not a verified stable message ID. For late
 # reads keep the actual optimistic user node from this composer's Enter event. Never
 # relocate it by text or by index, even if the same chat remounts with identical HTML.
 ARM_LATE_REPLY = r'''(editor, {slot, token, path, question, priorUsers, ttlMs, stop, approval}) => {
+  const followTurn = ''' + FOLLOW_TURN + r''';
   const onSideChat = () => location.origin === 'https://muse.ai' && location.pathname.replace(/\/$/, '') === path;
   if (!onSideChat()) return;
   const key = Symbol.for(slot);
@@ -58,20 +171,12 @@ ARM_LATE_REPLY = r'''(editor, {slot, token, path, question, priorUsers, ttlMs, s
   const running = () => Array.from(pane.querySelectorAll(controls)).some(visible);
   const identityAttrs = ['data-message-item', 'data-message-role', 'data-message-id'];
   const state = { token, clear, read, confirmed: false };
-  let row, prompt, pane, transcript, scopedUsers, snapshot, endKeyTask, enter;
+  let row, pane, follow, snapshot, endKeyTask, enter;
   const observer = new MutationObserver(records => {
     if (!onSideChat()) return clear();
     if (!row) return capture();
-    // Invalidate instead of re-identifying a detached, replaced, recycled, or superseded row.
-    for (const {target, attributeName, addedNodes, removedNodes} of records) {
-      if ((!attributeName || identityAttrs.includes(attributeName)) && row.contains(target) ||
-          [...removedNodes].some(node => node.contains(row))) return clear();
-      if (!pane.contains(target)) continue;
-      if ([...addedNodes, ...removedNodes].some(node =>
-          node.nodeType === 1 && (node.matches(user) || node.querySelector(user)))) return clear();
-      if (transcript.contains(target) || (target.nodeType === 1 && target.matches(controls))) snapshot = null;
-    }
-    if (snapshot && running()) snapshot = null;
+    if (follow.invalidated(records)) return clear();
+    if (snapshot && (running() || records.some(({target}) => follow.row().parentElement.contains(target)))) snapshot = null;
   });
   const expiry = setTimeout(clear, ttlMs);
   let keyDeadline = setTimeout(clear, 4000);
@@ -99,7 +204,7 @@ ARM_LATE_REPLY = r'''(editor, {slot, token, path, question, priorUsers, ttlMs, s
     enter = event;
     keyDeadline = setTimeout(() => { if (!state.confirmed) clear(); }, 4000);
     observer.observe(document.body, {childList: true, subtree: true, characterData: true,
-      attributes: true, attributeFilter: [...identityAttrs, 'class', 'style', 'hidden', 'aria-hidden']});
+      attributes: true, attributeOldValue: true, attributeFilter: [...identityAttrs, 'class', 'style', 'hidden', 'aria-hidden']});
     // Only an optimistic append during this trusted Enter dispatch is attributable.
     // A later identical message could have come from another client.
     endKeyTask = setTimeout(() => { enter = null; if (!row) clear(); }, 0);
@@ -130,33 +235,19 @@ ARM_LATE_REPLY = r'''(editor, {slot, token, path, question, priorUsers, ttlMs, s
     if (!pane || pane === document.body || !pane.contains(candidate) ||
         pane.querySelectorAll('[data-hatch-composer-root]').length !== 1) return clear();
     row = state.row = candidate;
-    prompt = body;
-    transcript = row.parentElement;
-    scopedUsers = users(pane);
+    follow = followTurn(row, existing, question, pane);
   }
   function read() {
-    if (!state.confirmed || !onSideChat() || !row.isConnected || row.parentElement !== transcript ||
-        !pane.contains(row) || !sameNodes(users(pane), scopedUsers) || !visible(row) ||
-        !row.contains(prompt) || !visible(prompt) || exact(prompt.textContent) !== question) return null;
-    if (running()) { snapshot = null; return null; }
-    const following = [];
-    for (let node = row.nextElementSibling; node; node = node.nextElementSibling) {
-      if (!node.matches(item)) continue;
-      if (existing.has(node) || node.dataset.messageRole !== 'assistant') return null;
-      if (visible(node)) following.push(node);
-    }
-    const texts = following.map(node => node.innerText.trim()).filter(Boolean);
-    if (!texts.length || texts.some(text => /^Thinking(?:\s*(?:\.{3}|…))?$/i.test(text))) {
-      snapshot = null;
-      return null;
-    }
-    const answer = texts.join('\n\n');
+    if (!state.confirmed || !onSideChat() || !pane.contains(follow.row())) return null;
+    const current = !running() && follow.answer();
+    if (!current) { snapshot = null; return null; }
+    const {text, nodes} = current;
     const now = performance.now();
-    if (snapshot?.answer !== answer || !sameNodes(following, snapshot.nodes)) {
-      snapshot = {answer, nodes: following, since: now};
+    if (snapshot?.text !== text || !sameNodes(nodes, snapshot.nodes)) {
+      snapshot = {text, nodes, since: now};
       return null;
     }
-    return now - snapshot.since >= 1400 ? answer : null;
+    return now - snapshot.since >= 1400 ? text : null;
   }
 }'''
 
@@ -239,12 +330,15 @@ class BrowserMuse:
             self.report('Muse: not sent (chat changed, composer not ready, or approval pending).')
             raise NotReady from None
 
+        before = None
         try:
-            # Count prior rendered user turns, without depending on React keeping the same DOM nodes.
-            prior_users = await editor.evaluate('''editor => {
+            before = await editor.evaluate_handle('''editor => {
               if ((editor.value ?? editor.innerText).trim()) return null;
-              return document.querySelectorAll('[data-message-item][data-message-role="user"]').length;
+              const existing = new Set(document.querySelectorAll('[data-message-item]'));
+              const users = [...existing].filter(row => row.dataset.messageRole === 'user').length;
+              return {existing, users, composer: editor.closest('[data-hatch-composer-root]')};
             }''')
+            prior_users = await before.evaluate('before => before?.users ?? null')
             if prior_users is None:
                 self.report('Muse: not sent (the composer already contains a draft).')
                 raise NotReady
@@ -265,15 +359,16 @@ class BrowserMuse:
                 raise NotReady
             await editor.press('Enter', timeout=2500)
             self.report('Muse: pressed Enter in Chrome; waiting to confirm the question and reply.')
-            observe_turn = '''({ question, path, stop, approval, priorUsers, reportProgress, replyTimeoutMs, slot, token }) => {
+            observe_turn = '''({ question, path, stop, approval, before, reportProgress, replyTimeoutMs, slot, token }) => {
               const matchesUser = ''' + MATCH_USER + ''';
-              const active = selector => Array.from(document.querySelectorAll(selector))
+              const followTurn = ''' + FOLLOW_TURN + ''';
+              const active = (root, selector) => Array.from(root.querySelectorAll(selector))
                 .some(node => node.getClientRects().length > 0);
               let last = null;
               let changed = performance.now();
-              let stableTimer;
-              let matched = false;
+              let row, pane, follow;
               let replying = false;
+              let finished = false;
               // A private JSHandle pulls these events. No page-global callback or Python binding.
               const events = [];
               let receive;
@@ -285,55 +380,73 @@ class BrowserMuse:
                 resolve(event);
               }
               function finish(status, answer = null) {
+                if (finished) return;
+                finished = true;
                 observer.disconnect();
                 clearTimeout(deadline);
-                clearTimeout(stableTimer);
+                clearInterval(check);
+                window.removeEventListener('pagehide', leave);
+                window.navigation?.removeEventListener('currententrychange', update);
                 const capture = token && window[Symbol.for(slot)];
                 if (capture?.token === token && (!capture.confirmed || !['reply_timeout', 'approval'].includes(status))) {
                   capture.clear();
                 }
                 publish({status, answer});
               }
+              function leave() { finish('chat_changed'); }
               function update() {
-                clearTimeout(stableTimer);
-                if (location.origin !== 'https://muse.ai' || location.pathname.replace(/\\/$/, '') !== path) {
-                  return finish('chat_changed');
+                if (finished) return;
+                if (location.origin !== 'https://muse.ai' || location.pathname.replace(/\\/$/, '') !== path) return leave();
+                if (!row) {
+                  if (active(document, approval)) return finish('approval');
+                  const users = [...document.querySelectorAll('[data-message-item][data-message-role="user"]')];
+                  const candidate = users.at(-1);
+                  if (users.length > before.users + 1) return finish('extra_turn');
+                  if (users.length !== before.users + 1 || before.existing.has(candidate) || !matchesUser(candidate, question)) return;
+                  pane = before.composer?.parentElement;
+                  while (pane && !pane.contains(candidate)) pane = pane.parentElement;
+                  if (!pane || pane === document.body || pane === document.documentElement ||
+                      pane.querySelectorAll('[data-hatch-composer-root]').length !== 1) return;
+                  row = candidate;
+                  follow = followTurn(row, before.existing, question, pane);
+                  if (reportProgress) {
+                    const capture = token && window[Symbol.for(slot)];
+                    const confirmed = capture?.token === token && capture.row === row;
+                    if (confirmed) capture.confirmed = true;
+                    publish({stage: 'delivered', delivery: confirmed ? token : null});
+                  }
                 }
-                if (active(approval)) return finish('approval');
-                const rows = Array.from(document.querySelectorAll('[data-message-item]'));
-                const users = rows.filter(row => row.dataset.messageRole === 'user');
-                if (users.length > priorUsers + 1) return finish('extra_turn');
-                if (users.length !== priorUsers + 1 || !matchesUser(users.at(-1), question)) return;
-                if (!matched && reportProgress) {
-                  const capture = token && window[Symbol.for(slot)];
-                  const confirmed = capture?.token === token && capture.row === users.at(-1);
-                  if (confirmed) capture.confirmed = true;
-                  publish({stage: 'delivered', delivery: confirmed ? token : null});
-                }
-                matched = true;
-                const following = rows.slice(rows.indexOf(users.at(-1)) + 1);
-                const answer = following.filter(row => row.dataset.messageRole === 'assistant' &&
-                    row.getClientRects().length && row.checkVisibility({visibilityProperty: true, opacityProperty: true}))
-                  .map(row => row.innerText.trim()).filter(text => text && !/^Thinking(?:\\s*(?:\\.{3}|…))?$/i.test(text))
-                  .join('\\n\\n');
-                if (answer && !replying && reportProgress) {
+                if (!pane.isConnected) return finish('turn_changed');
+                if (active(pane, approval)) return finish('approval');
+                const current = follow.answer();
+                if (current && !replying && reportProgress) {
                   replying = true;
                   publish({stage: 'replying'});
                 }
+                if (!current || active(pane, stop)) { last = null; return; }
                 const now = performance.now();
-                if (active(stop) || answer !== last) { last = answer; changed = now; }
-                if (!answer || active(stop)) return;
-                if (now - changed >= 1400) return finish('answer', answer);
-                stableTimer = setTimeout(update, Math.max(25, 1400 - (now - changed)));
+                if (!last || current.text !== last.text || current.nodes.length !== last.nodes.length ||
+                    current.nodes.some((node, i) => node !== last.nodes[i])) {
+                  last = current;
+                  changed = now;
+                } else if (now - changed >= 1400) return finish('answer', current.text);
               }
-              const observer = new MutationObserver(update);
-              const deadline = setTimeout(() => finish(matched ? 'reply_timeout' : 'question_not_detected'), replyTimeoutMs);
-              observer.observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true});
+              const observer = new MutationObserver(records => {
+                if (follow?.invalidated(records)) return finish('turn_changed');
+                update();
+              });
+              const deadline = setTimeout(() => finish(row ? 'reply_timeout' : 'question_not_detected'), replyTimeoutMs);
+              // Style/animation visibility can change without a DOM mutation.
+              const check = setInterval(update, 200);
+              window.addEventListener('pagehide', leave);
+              window.navigation?.addEventListener('currententrychange', update);
+              observer.observe(document.body, {childList: true, subtree: true, characterData: true,
+                attributes: true, attributeOldValue: true});
               update();
               return reportProgress ? {next} : next();
             }'''
             params = {'question': question, 'path': path, 'stop': STOP,
-                      'approval': APPROVAL, 'priorUsers': prior_users, 'reportProgress': progress is not None,
+                      'approval': APPROVAL, 'before': before, 'reportProgress': progress is not None,
                       'replyTimeoutMs': reply_timeout_ms, 'slot': self.late_slot, 'token': token}
             if progress is None:
                 result = await self.page.evaluate(observe_turn, params)
@@ -352,11 +465,15 @@ class BrowserMuse:
         except (BrowserTimeout, BrowserError, ValueError):
             # The key could have been pressed. Do not try another send.
             self.report('Muse: Chrome could not finish the turn; delivery is unconfirmed.')
-            raise RuntimeError('Delivery unconfirmed') from None
+            raise DeliveryUnconfirmed('browser_interrupted') from None
+        finally:
+            if before is not None:
+                await before.dispose()
         status = result['status']
         self.report({
             'approval': 'Muse: an approval appeared; no action was approved.',
-            'reply_timeout': 'Muse: the test question appeared, but no complete reply was detected.',
+            'reply_timeout': 'Muse: the question appeared, but no complete reply was detected.',
+            'turn_changed': 'Muse: the delivered turn changed; no ambiguous reply was forwarded.',
             'question_not_detected': 'Muse: could not match the submitted question on the page.',
             'chat_changed': 'Muse: Chrome left the selected side chat after submission.',
             'extra_turn': 'Muse: more than one new user turn appeared; no reply was forwarded.',
@@ -365,7 +482,7 @@ class BrowserMuse:
         if status in ('reply_timeout', 'question_not_detected', 'approval'):
             raise NoReply
         if status != 'answer':
-            raise RuntimeError('Delivery unconfirmed')
+            raise DeliveryUnconfirmed(status)
         return result['answer'].replace('\x00', '')
 
 

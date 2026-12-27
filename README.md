@@ -4,6 +4,13 @@ Muse Wrist is a Pebble watch app for dictating a question, reading Muse’s repl
 
 This setup uses an owner-only InstaBox, a private HTTPS port, and a visible Chromium window signed in to Muse by the owner. Use **one dedicated Muse side chat**, not Main or a shared chat. Do not use that chat for other conversations while the relay is running. The phone and relay do not need to be on the same Wi-Fi.
 
+## Watch controls · v0.3.31
+
+- **Select** at the microphone starts Pebble dictation. The phone may wake the relay with a read-only request, but the question stays on the watch until you confirm.
+- **Confirm:** press Select at the checkmark to send, or Back at the gray microphone to discard the draft and speak again. Use Up and Down to page through long questions or replies.
+- **Muse Thinking:** the four segments track phone receipt, delivery to Muse, the start of a reply, and the final answer. The active segment pulses. This is not a timer or a generation percentage.
+- **Muse Reply:** press Select at the microphone with a plus sign to ask a follow-up. The watch gives a short vibration on a reply or a terminal error.
+
 ## 1. Prepare the relay on InstaBox
 
 ### Free plan ($0)
@@ -12,7 +19,7 @@ The [InstaBox Free plan](https://instabox.sh/docs/account/pricing) is sufficient
 
 Free machines [auto-pause after 30 minutes of inactivity and have a per-run limit](https://instabox.sh/docs/machines/auto-pause), so this is not an always-on relay. Authenticated requests can wake an automatically paused machine, but the next watch request may take longer. If you paused or stopped the machine yourself, resume or start it manually. If it boots without restoring the old process, start the relay again. Check the current [plan limits](https://instabox.sh/docs/account/limits) if behavior or allowances differ.
 
-Open the **Computer** desktop on your private InstaBox. In a terminal inside that desktop, clone your private repository using your own GitHub authentication, then enter its root:
+Open the **Computer** desktop on your private InstaBox. In a terminal inside that desktop, clone the public source and enter its root:
 
 ```sh
 git clone https://github.com/xsunfeng/muse-wrist.git
@@ -42,7 +49,7 @@ with os.fdopen(fd, 'w', encoding='ascii') as handle:
 PY
 ```
 
-Keep `relay-key`, the Chromium profile, and any private port links out of Git, screenshots, logs, and shared messages. A private repository is not a place to store credentials.
+Keep `relay-key`, the Chromium profile, and any private port links out of Git, screenshots, logs, and shared messages. Never commit credentials, a configured relay hostname, or a personal installer.
 
 ## 2. Publish only the private HTTPS port and start
 
@@ -92,7 +99,9 @@ pebble build
 - **After updating the repo:** Stop the old relay with **Ctrl+C** in the terminal running it, then run `./start` again. Select the same dedicated chat in Chromium and repeat **Enter**, then **START**. Updating files alone does not replace the running process. You do not need to rotate the key or republish the private port for a normal restart.
 - **`Address already in use` / `Errno 98`:** Another process still holds 8766. On the relay host, `ss -ltnp 'sport = :8766'` can identify the listener. If it is your old relay, return to its terminal and stop it. If it was suspended with Ctrl+Z, resume it in that terminal with `fg` before Ctrl+C. Check that the listener is gone before starting again. Do not stop an unrelated process.
 - **Relay offline after inactivity:** An authenticated private-port request can wake an automatically paused InstaBox, but startup can take time and the first turn may time out. If you manually paused or stopped the instance, use **Resume** or **Start** in InstaBox. If Chromium has lost its session, sign in again in the desktop and restart the relay with the same side chat. Run a fresh owner test after confirming readiness; do not replay a question that already reached Muse.
-- **`Checking last reply` (v0.3.11):** The phone checks for the existing turn’s reply immediately, then about every **2 seconds** for up to **10 seconds**. This is read-only: it does not resend the question or cancel generation. It can only recover a reply the relay can still attribute to that exact turn in the dedicated side chat. `No reply yet` is not a guarantee that Muse did not receive the question. The elapsed bar is not a measure of Muse’s generation progress.
+- **`Checking last reply`:** The phone checks for the existing turn’s reply immediately, then about every **2 seconds** for up to **10 seconds**. This is read-only: it does not resend the question or cancel generation. It can only recover a reply the relay can still attribute to that exact turn in the dedicated side chat. `No reply yet` is not a guarantee that Muse did not receive the question. After delivery, the watch can also request a read-only check of the same turn if the phone stops reporting progress.
+
+The relay writes local status checkpoints to `reply-checkpoints.log` (turn number, elapsed milliseconds and event, not questions or replies). A successful HTTP response does not confirm delivery to the watch.
 
 The relay depends on a signed-in browser and the Muse web UI. Fixture and emulator results do not establish physical-watch, cellular, or cold-start reliability for your setup. Verify those with your own phone and watch.
 

@@ -5,6 +5,7 @@ import hmac
 import os
 import re
 import secrets
+from itertools import count
 from time import monotonic
 from uuid import UUID
 
@@ -37,6 +38,16 @@ class NotReady(Exception):
     """Not sent: the backend is not ready for a new question."""
 
 
+class DeliveryUnconfirmed(RuntimeError):
+    """Fixed reason code for a post-submit browser failure; never retry the send."""
+
+    codes = {'browser_interrupted', 'turn_changed', 'chat_changed', 'extra_turn'}
+
+    def __init__(self, code):
+        super().__init__('Delivery unconfirmed')
+        self.code = code if code in self.codes else 'browser_interrupted'
+
+
 class GadgetCLI:
     def __init__(self, chat_id, command="musegadget"):
         self.chat_id = chat_id
@@ -66,7 +77,7 @@ class GadgetCLI:
         return answer
 
 
-def make_app(key, send, *, private_port=False):
+def make_app(key, send, *, private_port=False, checkpoint=None):
     app = web.Application(client_max_size=4096)
     turning = asyncio.Lock()
     header, expected = ('X-Muse-Wrist-Key', key) if private_port else ('Authorization', f'Bearer {key}')
@@ -75,6 +86,11 @@ def make_app(key, send, *, private_port=False):
     epoch = secrets.token_hex(16)
     turns = {}
     job = None
+    turn_numbers = count(1)
+
+    def trace(turn, event):
+        if checkpoint is not None:
+            checkpoint(turn["number"], round((monotonic() - turn["started"]) * 1000), event)
 
     def busy():
         return turning.locked() or (job is not None and not job.done())
@@ -144,6 +160,7 @@ def make_app(key, send, *, private_port=False):
     async def run_turn(turn, question):
         def progress(stage):
             turn["stage"] = stage
+            trace(turn, stage)
 
         def confirm_delivery(token):
             if turn["stage"] == "delivered":
@@ -173,11 +190,26 @@ def make_app(key, send, *, private_port=False):
                 turn["result"] = {"status": 200, "answer": watch_text(answer)}
             except NotReady:
                 turn["result"] = {"status": 503, "error": "not_sent"}
-            except (NoReply, TimeoutError):
+            except NoReply:
+                trace(turn, 'reply_not_captured')
                 turn["result"] = {"status": 504, "error": "no_reply"}
+            except TimeoutError:
+                trace(turn, 'job_deadline')
+                turn["result"] = {"status": 504, "error": "no_reply"}
+            except DeliveryUnconfirmed as error:
+                trace(turn, error.code)
+                if error.code == 'browser_interrupted' and turn.get('delivery'):
+                    # The read-only observer may still have the exact turn. It
+                    # refuses changed pages and ambiguous identity on its own.
+                    turn["result"] = {"status": 504, "error": "no_reply"}
+                else:
+                    turn["result"] = {"status": 502, "error": "delivery_unconfirmed"}
             except Exception:
+                trace(turn, 'relay_internal')
                 turn["result"] = {"status": 502, "error": "delivery_unconfirmed"}
             finally:
+                if turn["result"] is not None:
+                    trace(turn, f'result_{turn["result"]["status"]}')
                 if (turn["result"] or {}).get("status") != 504:
                     turn.pop("delivery", None)
 
@@ -193,6 +225,7 @@ def make_app(key, send, *, private_port=False):
             if answer and not busy() and monotonic() < turn["expires"]:
                 turn["result"] = {"status": 200, "answer": watch_text(answer)}
                 turn["stage"] = "replying"
+                trace(turn, 'late_200')
                 del turn["delivery"]
         except (OSError, RuntimeError, TimeoutError, UnicodeError):
             pass  # A failed read leaves the original 504 intact.
@@ -218,7 +251,11 @@ def make_app(key, send, *, private_port=False):
                     turn = None
             if turn is None:
                 return turn_response({"ticket": f"{epoch}.{now}", "stage": "pending", "accepted": False, "result": None})
-            return turn_response({"ticket": turn["ticket"], "stage": turn["stage"], "accepted": True, "result": turn["result"]})
+            result = turn["result"]
+            if request.method == 'GET' and result is not None and turn.get('reported_get') != result['status']:
+                turn['reported_get'] = result['status']
+                trace(turn, f'get_{result["status"]}')
+            return turn_response({"ticket": turn["ticket"], "stage": turn["stage"], "accepted": True, "result": result})
 
         try:
             body = await request.json()
@@ -251,8 +288,10 @@ def make_app(key, send, *, private_port=False):
             return turn_response({"error": "busy"}, 429)
 
         # There is no await between checking availability and reserving the job.
-        turn = {"ticket": ticket, "expires": expires, "fingerprint": fingerprint, "stage": "pending", "result": None}
+        turn = {"ticket": ticket, "expires": expires, "fingerprint": fingerprint, "stage": "pending", "result": None,
+                "number": next(turn_numbers), "started": monotonic()}
         turns[request_id] = turn
+        trace(turn, 'accepted')
         job = asyncio.create_task(run_turn(turn, question))
         return turn_response({"accepted": True}, 202)
 

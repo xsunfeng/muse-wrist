@@ -1,6 +1,11 @@
 /* global Pebble, localStorage, XMLHttpRequest */
 var configKey = 'muse-wrist-relay';
 var pending = false;
+var warmup = null;
+var warmupMaxAge = 30000;
+var turnTimeout = 88000;
+var recoveryTimeout = 10000;
+var watchCheckMaxAge = turnTimeout + recoveryTimeout;
 
 function config() {
   try {
@@ -59,6 +64,10 @@ Pebble.addEventListener('configmessage', function (event) {
     var saved = { origin: RELAY_ORIGIN, key: key, portToken: portToken };
     if (sameRelay(old, saved) && old.replyTurns) saved.replyTurns = old.replyTurns;
     localStorage.setItem(configKey, JSON.stringify(saved));
+    if (!sameRelay(old, saved)) {
+      discardWarmup();
+      if (pending) pending.settingsChanged();
+    }
     event.respond({ saved: true, hasKey: true, hasPortToken: true });
   } catch (_) {
     event.respond({ error: 'Could not save on this phone. Reopen settings in the Pebble app.' });
@@ -109,9 +118,30 @@ function updateReplyTurns(settings, id, entry, accepted) {
   var next = turns.filter(function (turn) { return turn.id !== id; });
   if (entry) next = [entry].concat(accepted ? [] : next).slice(0, 2);
   if (JSON.stringify(turns) === JSON.stringify(next)) return;
-  if (next.length) saved.replyTurns = next;
+  saveReplyTurns(saved, next);
+}
+
+function saveReplyTurns(saved, turns) {
+  if (turns.length) saved.replyTurns = turns;
   else delete saved.replyTurns;
-  try { localStorage.setItem(configKey, JSON.stringify(saved)); } catch (_) {}
+  try {
+    localStorage.setItem(configKey, JSON.stringify(saved));
+    return true;
+  } catch (_) { return false; }
+}
+
+function claimWatchCheck(settings, turn) {
+  var turns = replyTurns(settings);
+  var now = Date.now();
+  var matches = turns.filter(function (entry) {
+    var age = now - entry.started;
+    return entry.watchTurn === turn && typeof entry.started === 'number' && age >= 0 && age < watchCheckMaxAge;
+  });
+  if (matches.length !== 1 || matches[0].watchChecked) return;
+  var target = matches[0];
+  // Consume only the check; keep both slots and their order for ordinary busy recovery.
+  target.watchChecked = true;
+  if (saveReplyTurns(settings, turns)) return target;
 }
 
 var requestSequence = 0;
@@ -128,13 +158,103 @@ var changedText = 'Relay settings changed. Try again to use the new settings.';
 var unknownText = 'Could not confirm delivery. Check the Pebble chat in Muse.';
 var recoveryTimeoutText = 'No reply yet. Muse may still be processing. Check the Pebble chat in Muse.';
 
+function openRelayRequest(xhr, settings, method, id, data) {
+  xhr.open(method, settings.origin + '/turn/' + id, true);
+  xhr.setRequestHeader('Authorization', 'Bearer ' + (settings.portToken || settings.key));
+  if (settings.portToken) xhr.setRequestHeader('X-Muse-Wrist-Key', settings.key);
+  if (data !== null) xhr.setRequestHeader('Content-Type', 'application/json');
+}
+
+function readTicket(body) {
+  return body && typeof body.ticket === 'string' && /^([^.]+)\.\d+$/.exec(body.ticket);
+}
+
+function validTurnState(body, ticket) {
+  return ticket && typeof body.accepted === 'boolean' &&
+    (body.stage === 'pending' || body.stage === 'delivered' || body.stage === 'replying') &&
+    (body.result === null || (body.result && typeof body.result === 'object'));
+}
+
+function explicitlyNotSent(body) { return body && body.error === 'not_sent'; }
+
+function discardWarmup() {
+  if (warmup) warmup.cancel();
+  warmup = null;
+}
+
+function usableWarmup(entry, settings) {
+  var age = Date.now() - entry.started;
+  return age >= 0 && age < warmupMaxAge && sameRelay(entry.settings, settings);
+}
+
+function startWarmup(settings) {
+  if (pending || !settings.origin || !settings.key) return;
+  if (warmup && usableWarmup(warmup, settings)) return;
+  discardWarmup();
+  var entry = warmup = { settings: settings, id: nextRequestId(), started: Date.now(), cancel: cancel };
+  var xhr, timer, settled = false;
+  function cancel() {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (xhr) try { xhr.abort(); } catch (_) {}
+  }
+  function done(body, abort) {
+    if (settled) return;
+    if (abort) cancel();
+    else {
+      settled = true;
+      clearTimeout(timer);
+    }
+    if (!usableWarmup(entry, config())) body = null;
+    if (entry.receive) entry.receive(body);
+    else if (body) entry.body = body;
+    else if (warmup === entry) warmup = null;
+  }
+  try {
+    xhr = new XMLHttpRequest();
+    openRelayRequest(xhr, settings, 'GET', entry.id, null);
+    xhr.onload = function () {
+      var body;
+      try { body = JSON.parse(xhr.responseText); } catch (_) {}
+      // An unused ID must have exactly the relay's fresh-turn state.
+      if (xhr.status !== 200 || !validTurnState(body, readTicket(body)) ||
+          body.accepted || body.stage !== 'pending' || body.result !== null || explicitlyNotSent(body)) body = null;
+      done(body);
+    };
+    xhr.onerror = xhr.ontimeout = xhr.onabort = function () { done(null); };
+    timer = setTimeout(function () { done(null, true); }, 12000);
+    xhr.send(null);
+  } catch (_) {
+    if (settled) throw _;
+    done(null, true);
+  }
+}
+
 Pebble.addEventListener('appmessage', function (event) {
-  var turn = event.payload.Turn;
-  var question = event.payload.Question;
-  if (typeof turn !== 'number' || typeof question !== 'string' || !question.trim()) return;
+  var data = event.payload || {};
+  var turn = data.Turn;
+  var question = data.Question;
+  if (data.Check !== undefined) {
+    if (data.Check !== 1 || typeof turn !== 'number' || turn % 1 !== 0 ||
+        question !== undefined || data.Warmup !== undefined) return;
+    var current = config();
+    if (!current.origin || !current.key) return;
+    if (pending) pending.check(turn, current);
+    else {
+      var target = claimWatchCheck(current, turn);
+      if (target) startTurn(current, turn, null, target);
+    }
+    return;
+  }
+  if (typeof turn !== 'number' || typeof question !== 'string' || !question.trim()) {
+    if (data.Warmup === 1 && turn === undefined && question === undefined) startWarmup(config());
+    return;
+  }
   var settings = config();
   if (pending && !sameRelay(pending.settings, settings)) pending.stop();
   if (!settings.origin || !settings.key) {
+    discardWarmup();
     toWatch(turn, 3, 'Open Muse Wrist settings in the Pebble phone app and connect your relay.', true);
     return;
   }
@@ -142,20 +262,31 @@ Pebble.addEventListener('appmessage', function (event) {
   else startTurn(settings, turn, question);
 });
 
-function startTurn(settings, turn, question) {
-  var request = { settings: settings, stop: stop, rebind: rebind, acknowledged: acknowledged };
+function startTurn(settings, turn, question, checkTarget) {
+  var request = { settings: settings, stop: stop, rebind: rebind, acknowledged: acknowledged, check: check,
+    settingsChanged: function () { if (warmed || checkTarget) finish(3, changedText); } };
   pending = request;
-  var id = nextRequestId();
-  var active, callTimer, nextTimer, watchdog, checkingTimer;
+  var warmed = checkTarget ? null : warmup;
+  if (!checkTarget) warmup = null;
+  if (warmed && !usableWarmup(warmed, settings)) {
+    warmed.cancel();
+    warmed = null;
+  }
+  var id = checkTarget ? checkTarget.id : warmed ? warmed.id : nextRequestId();
+  var originalTurn = turn, started = Date.now();
+  var active, callTimer, nextTimer, watchdog, checkingTimer, scheduled;
   var epoch, payload, stage = 1, reconnected = false, preflightRetried = false;
-  var posts = 0, accepted = false, possiblySent = false, checking = false, recovering = false;
+  var posts = 0, accepted = false, possiblySent = false, checking = false, recoveryTarget;
 
   function abortXHR(xhr) {
     if (xhr) try { xhr.abort(); } catch (_) {}
   }
   function cancelWork() {
+    if (warmed) warmed.cancel();
+    warmed = null;
     clearTimeout(callTimer);
     clearTimeout(nextTimer);
+    nextTimer = scheduled = null;
     clearTimeout(watchdog);
     clearTimeout(checkingTimer);
     var xhr = active;
@@ -176,11 +307,14 @@ function startTurn(settings, turn, question) {
     } : null);
   }
   function acknowledged(replyId) {
-    if (recovering && id === replyId) {
+    if (recoveryTarget && id === replyId) {
+      if (checkTarget && turn === originalTurn) return stop();
       finish(3, 'The previous reply already arrived. Your new question was not sent.');
     }
   }
-  function currentTarget() { return { id: id, epoch: epoch }; }
+  function currentTarget() {
+    return recoveryTarget || { id: id, epoch: epoch, watchTurn: originalTurn, started: started };
+  }
   function previousTarget() {
     return replyTurns(settings).filter(function (entry) { return entry.id !== id; })[0];
   }
@@ -190,7 +324,7 @@ function startTurn(settings, turn, question) {
     updateReplyTurns(settings, id, currentTarget(), true);
   }
   function rebind(newTurn) {
-    if (recovering) {
+    if (recoveryTarget) {
       if (turn !== newTurn) {
         turn = newTurn;
         toWatch(turn, 8);
@@ -204,12 +338,13 @@ function startTurn(settings, turn, question) {
   }
   function recover(target) {
     cancelWork();
-    recovering = true;
+    recoveryTarget = target;
     id = target.id;
     epoch = target.epoch;
     question = payload = null;
-    toWatch(turn, 8);
-    watchdog = setTimeout(function () { finish(3, recoveryTimeoutText); }, 10000);
+    if (!checkTarget) toWatch(turn, 8);
+    var timeout = checkTarget ? Math.min(recoveryTimeout, watchCheckMaxAge - (Date.now() - target.started)) : recoveryTimeout;
+    watchdog = setTimeout(function () { finish(3, recoveryTimeoutText); }, timeout);
     recoveryTick();
   }
   function recoveryTick() {
@@ -223,7 +358,8 @@ function startTurn(settings, turn, question) {
         return finish(3, 'The previous reply is no longer available. Check the Pebble chat in Muse.');
       }
       if (explicitlyNotSent(body) || (ticket && explicitlyNotSent(body.result))) return notSent();
-      if (ticket && body.accepted === true) updateReplyTurns(settings, id, currentTarget(), true);
+      if (checkTarget && !validTurnState(body, ticket)) return;
+      if (!checkTarget && ticket && body.accepted === true) updateReplyTurns(settings, id, currentTarget(), true);
       if (ticket && body.accepted === true && body.result && isAnswer(body.result)) {
         finish(2, body.result.answer);
       }
@@ -231,9 +367,20 @@ function startTurn(settings, turn, question) {
     });
   }
   function schedule(fn) {
-    nextTimer = setTimeout(function () {
-      if (pending === request) fn();
+    scheduled = fn;
+    var timer = nextTimer = setTimeout(function () {
+      if (nextTimer !== timer || pending !== request) return;
+      nextTimer = scheduled = null;
+      fn();
     }, 1000);
+  }
+  function check(checkTurn, current) {
+    if (checkTurn !== turn || active || scheduled !== poll ||
+        (!accepted && stage < 5) || !sameRelay(settings, current)) return;
+    // Wake a waiting read without aborting transport or extending the original watchdog.
+    clearTimeout(nextTimer);
+    nextTimer = scheduled = null;
+    get(false, false, null, true);
   }
   function reconnect() {
     if (reconnected) return;
@@ -271,10 +418,7 @@ function startTurn(settings, turn, question) {
     try {
       xhr = new XMLHttpRequest();
       active = xhr;
-      xhr.open(method, settings.origin + '/turn/' + id, true);
-      xhr.setRequestHeader('Authorization', 'Bearer ' + (settings.portToken || settings.key));
-      if (settings.portToken) xhr.setRequestHeader('X-Muse-Wrist-Key', settings.key);
-      if (data !== null) xhr.setRequestHeader('Content-Type', 'application/json');
+      openRelayRequest(xhr, settings, method, id, data);
       xhr.onload = function () {
         var body;
         try { body = JSON.parse(xhr.responseText); } catch (_) {}
@@ -297,10 +441,6 @@ function startTurn(settings, turn, question) {
   function isAnswer(result) {
     return result.status === 200 && typeof result.answer === 'string' && result.answer;
   }
-  function readTicket(body) {
-    return body && typeof body.ticket === 'string' && /^([^.]+)\.\d+$/.exec(body.ticket);
-  }
-  function explicitlyNotSent(body) { return body && body.error === 'not_sent'; }
   function notSent() {
     updateReplyTurns(settings, id);
     finish(3, notSentText);
@@ -338,9 +478,11 @@ function startTurn(settings, turn, question) {
   function poll() { get(false, false); }
   function retryCheck() { get(false, true); }
   function preflight() { get(true, false); }
-  function get(first, canRetryPost) {
+  function get(first, canRetryPost, warmedBody, watchCheck) {
     var again = first ? preflight : canRetryPost ? retryCheck : poll;
-    call('GET', null, first ? 12000 : 5000, function (status, body) {
+    function receive(status, body) {
+      // A nudge may not fall back to a different cached turn on a busy response.
+      if (watchCheck && status === 429) return schedule(poll);
       if (status !== 401 && status !== 429 && explicitlyNotSent(body)) return notSent();
       if (transient(status)) {
         if (first && preflightRetried) {
@@ -360,9 +502,7 @@ function startTurn(settings, turn, question) {
         updateReplyTurns(settings, id);
         return finish(3, 'Relay restarted. Check the Pebble chat in Muse before sending again.');
       }
-      if (!ticket || typeof body.accepted !== 'boolean' ||
-          (body.stage !== 'pending' && body.stage !== 'delivered' && body.stage !== 'replying') ||
-          !(body.result === null || (body.result && typeof body.result === 'object'))) {
+      if (!validTurnState(body, ticket)) {
         if (first) return finish(3, 'Could not verify the relay. No question was sent.');
         return schedule(again);
       }
@@ -379,18 +519,31 @@ function startTurn(settings, turn, question) {
       }
       if (!accepted && (first || canRetryPost)) return post();
       schedule(poll);
-    });
+    }
+    if (warmedBody) receive(200, warmedBody);
+    else call('GET', null, first ? 12000 : 5000, receive);
   }
+  function warmPreflight(body) {
+    warmed = null;
+    if (pending !== request) return;
+    if (!sameRelay(settings, config())) return finish(3, changedText);
+    if (body) return get(true, false, body);
+    id = nextRequestId();
+    preflight();
+  }
+  if (checkTarget) return recover(checkTarget);
   toWatch(turn, 1);
   watchdog = setTimeout(function () {
     if (possiblySent || accepted) recover(currentTarget());
     else finish(3, 'Timed out waiting for the relay. No question was sent.');
-  }, 88000);
+  }, turnTimeout);
   checkingTimer = setTimeout(function () {
     if (pending === request) {
       checking = true;
       toWatch(turn, 7);
     }
   }, 30000);
-  preflight();
+  if (!warmed) preflight();
+  else if (warmed.body) warmPreflight(warmed.body);
+  else warmed.receive = warmPreflight;
 }

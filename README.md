@@ -2,6 +2,14 @@
 
 Muse Wrist is a Pebble watch app for dictating a question, reading Muse’s reply, and asking a follow-up in the same chat. It supports Pebble Time (`basalt`), Pebble Time 2 (`emery`), and Pebble Round 2 (`gabbro`). It uses the **stock Pebble phone app** for dictation and network access; there is no separate phone app.
 
+## Demo
+
+![Muse Wrist on Pebble Time, Time 2 and Round 2: dictate a question, confirm it, read the reply and ask a follow-up](docs/images/walkthrough.gif)
+
+*Pebble SDK emulator screenshots with sample questions and replies. The animation is edited for pace, not a measure of response time.*
+
+**Full-size screenshots:** [Pebble Time](docs/images/time.png) · [Pebble Time 2](docs/images/time-2.png) · [Pebble Round 2](docs/images/round-2.png)
+
 This setup uses an owner-only InstaBox, a private HTTPS port, and a visible Chromium window signed in to Muse by the owner. Use **one dedicated Muse side chat**, not Main or a shared chat. Do not use that chat for other conversations while the relay is running. The phone and relay do not need to be on the same Wi-Fi.
 
 ## Watch controls · v0.3.31
